@@ -1,0 +1,10 @@
+{
+  "include_paths": [
+    "D:/Filme",
+    "E:/Videos"
+  ],
+  "exclude_paths": [
+    "D:/Filme/Private",
+    "E:/Videos/Work"
+  ]
+}

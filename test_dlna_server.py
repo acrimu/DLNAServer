@@ -14,6 +14,16 @@ class LibraryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             library.decode("..%2Fsecret")
 
+    def test_virtual_library_includes_roots_and_hides_exclusions(self):
+        root = Path(__file__).parent.resolve()
+        excluded = root / "README.md"
+        library = Library([root], [excluded], virtual_root=True)
+        self.assertIsNone(library.decode("0"))
+        self.assertEqual(library.decode("r0"), root)
+        self.assertNotIn(excluded, library.children(root))
+        with self.assertRaises(FileNotFoundError):
+            library.decode(library.encode(excluded))
+
     def test_mime_override(self):
         self.assertEqual(mime_for(Path("video.mkv")), "video/x-matroska")
 

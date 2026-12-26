@@ -57,11 +57,11 @@ Press `Ctrl+C` to stop the server.
 ```text
 usage: dlna_server.py [-h] [--name NAME] [--host HOST]
                       [--advertise ADDRESS] [--port PORT]
-                      [--debug-discovery]
-                      folder
+                      [--debug-discovery] [--config CONFIG]
+                      [folder]
 
 positional arguments:
-  folder               Folder to share
+  folder               Single folder to share
 
 options:
   --name NAME          Display name shown to media players
@@ -69,6 +69,7 @@ options:
   --advertise ADDRESS  LAN IPv4 address advertised to players
   --port PORT          HTTP streaming port (default: 8200)
   --debug-discovery    Log incoming SSDP discovery searches
+  --config CONFIG      JSON file with included and excluded paths
 ```
 
 For example:
@@ -82,6 +83,38 @@ If the wrong network adapter is detected, specify the computer's LAN address:
 ```powershell
 python .\dlna_server.py "D:\Filme" --advertise 192.168.1.25
 ```
+
+## Multiple and excluded paths
+
+Use a JSON configuration file to combine several folders into one media
+library and recursively hide selected paths. Copy `config.example.json`, edit
+the paths, and run:
+
+```powershell
+python .\dlna_server.py --config .\config.json
+```
+
+Configuration format:
+
+```json
+{
+  "include_paths": [
+    "D:/Filme",
+    "E:/Videos"
+  ],
+  "exclude_paths": [
+    "D:/Filme/Private",
+    "E:/Videos/Work"
+  ]
+}
+```
+
+Each included path appears as a folder at the top of the DLNA library. An
+excluded file or directory is hidden together with everything below it. Paths
+may be absolute or relative to the configuration file. Included directories
+must exist when the server starts; excluded paths do not need to exist yet.
+
+Use either the positional `folder` argument or `--config`, not both.
 
 ## Windows network configuration
 

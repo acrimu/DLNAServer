@@ -6,6 +6,7 @@ import argparse
 import email.utils
 import functools
 import html
+import json
 import mimetypes
 import os
 import socket
@@ -112,28 +113,69 @@ DLNA_FEATURES = "DLNA.ORG_OP=11;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=0170000000000000000
 
 
 class Library:
-    def __init__(self, root: Path):
-        self.root = root.resolve(strict=True)
-        if not self.root.is_dir():
-            raise ValueError(f"Not a directory: {root}")
+    def __init__(self, roots, excludes=None, virtual_root=False):
+        if isinstance(roots, Path):
+            roots = [roots]
+        self.roots = tuple(path.resolve(strict=True) for path in roots)
+        if not self.roots:
+            raise ValueError("At least one included path is required")
+        if any(not path.is_dir() for path in self.roots):
+            raise ValueError("Every included path must be a directory")
+        self.excludes = tuple(path.resolve() for path in (excludes or []))
+        self.virtual_root = virtual_root
+        # Kept for compatibility with callers using the original single-root API.
+        self.root = self.roots[0]
+
+    def is_excluded(self, path: Path) -> bool:
+        resolved = path.resolve()
+        return any(resolved == excluded or excluded in resolved.parents for excluded in self.excludes)
 
     def encode(self, path: Path) -> str:
-        if path == self.root:
+        path = path.resolve()
+        if not self.virtual_root and path == self.root:
             return "0"
-        return urllib.parse.quote(path.relative_to(self.root).as_posix(), safe="")
+        exact = next(((index, root) for index, root in enumerate(self.roots) if path == root), None)
+        matches = [(index, root) for index, root in enumerate(self.roots) if root in path.parents]
+        match = exact or (max(matches, key=lambda item: len(item[1].parts)) if matches else None)
+        if match:
+            index, root = match
+            relative = path.relative_to(root).as_posix()
+            return f"r{index}" + (":" + urllib.parse.quote(relative, safe="") if relative else "")
+        raise ValueError("Path is outside the media library")
 
-    def decode(self, object_id: str) -> Path:
-        rel = "" if object_id == "0" else urllib.parse.unquote(object_id)
-        candidate = (self.root / rel).resolve()
-        if candidate != self.root and self.root not in candidate.parents:
+    def decode(self, object_id: str):
+        if object_id == "0":
+            return None if self.virtual_root else self.root
+        decoded = urllib.parse.unquote(object_id)
+        root_id, separator, relative = decoded.partition(":")
+        if not root_id.startswith("r") or not root_id[1:].isdigit():
             raise ValueError("Invalid object id")
+        index = int(root_id[1:])
+        if index >= len(self.roots):
+            raise ValueError("Invalid object id")
+        candidate = (self.roots[index] / (urllib.parse.unquote(relative) if separator else "")).resolve()
+        root = self.roots[index]
+        if candidate != root and root not in candidate.parents:
+            raise ValueError("Invalid object id")
+        if self.is_excluded(candidate):
+            raise FileNotFoundError("Excluded object")
         return candidate
 
-    def children(self, path: Path) -> list[Path]:
+    def children(self, path):
+        if path is None:
+            return [root for root in self.roots if not self.is_excluded(root)]
         try:
-            return sorted(path.iterdir(), key=lambda p: (not p.is_dir(), p.name.casefold()))
+            visible = (child for child in path.iterdir() if not self.is_excluded(child))
+            return sorted(visible, key=lambda p: (not p.is_dir(), p.name.casefold()))
         except (OSError, PermissionError):
             return []
+
+    def parent_id(self, path: Path) -> str:
+        path = path.resolve()
+        for root in self.roots:
+            if path == root:
+                return "0" if self.virtual_root else "-1"
+        return self.encode(path.parent)
 
 
 class DLNAServer(ThreadingHTTPServer):
@@ -341,9 +383,12 @@ def soap_args(body: bytes) -> dict[str, str]:
     return {node.tag.split("}")[-1]: node.text or "" for node in action}
 
 
-def didl_entry(server: DLNAServer, path: Path) -> str:
-    lib, oid = server.library, server.library.encode(path)
-    parent = "-1" if path == lib.root else "0" if path.parent == lib.root else lib.encode(path.parent)
+def didl_entry(server: DLNAServer, path) -> str:
+    lib = server.library
+    if path is None:
+        return f'<container id="0" parentID="-1" restricted="1" childCount="{len(lib.children(None))}"><dc:title>{html.escape(server.friendly_name)}</dc:title><upnp:class>object.container.storageFolder</upnp:class></container>'
+    oid = lib.encode(path)
+    parent = lib.parent_id(path)
     title = html.escape(path.name)
     if path.is_dir():
         return f'<container id="{oid}" parentID="{parent}" restricted="1" childCount="{len(lib.children(path))}"><dc:title>{title}</dc:title><upnp:class>object.container.storageFolder</upnp:class></container>'
@@ -358,7 +403,7 @@ def didl_entry(server: DLNAServer, path: Path) -> str:
 
 def browse_response(server: DLNAServer, args: dict[str, str]) -> str:
     target = server.library.decode(args.get("ObjectID", "0"))
-    if not target.exists():
+    if target is not None and not target.exists():
         raise FileNotFoundError
     metadata = args.get("BrowseFlag") == "BrowseMetadata"
     entries = [target] if metadata else server.library.children(target)
@@ -431,25 +476,63 @@ class SSDP(threading.Thread):
         self.sock.close()
 
 
+def load_library_config(filename: Path) -> Library:
+    config_file = filename.resolve(strict=True)
+    try:
+        data = json.loads(config_file.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        raise ValueError(f"Invalid JSON in {config_file}: {error}") from error
+    if not isinstance(data, dict):
+        raise ValueError("The config file must contain a JSON object")
+    includes = data.get("include_paths")
+    excludes = data.get("exclude_paths", [])
+    if not isinstance(includes, list) or not includes or not all(isinstance(item, str) and item for item in includes):
+        raise ValueError("include_paths must be a non-empty list of paths")
+    if not isinstance(excludes, list) or not all(isinstance(item, str) and item for item in excludes):
+        raise ValueError("exclude_paths must be a list of paths")
+
+    def resolve_config_path(value: str) -> Path:
+        path = Path(value).expanduser()
+        return path if path.is_absolute() else config_file.parent / path
+
+    return Library(
+        [resolve_config_path(value) for value in includes],
+        [resolve_config_path(value) for value in excludes],
+        virtual_root=True,
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description="Share a folder with DLNA/UPnP players")
-    parser.add_argument("folder", type=Path)
+    parser.add_argument("folder", nargs="?", type=Path, help="single folder to share")
+    parser.add_argument("--config", type=Path, help="JSON file containing include_paths and exclude_paths")
     parser.add_argument("--name", default=f"DLNA on {socket.gethostname()}")
     parser.add_argument("--host", default="0.0.0.0", help="HTTP bind address")
     parser.add_argument("--advertise", default=local_ip(), help="LAN IPv4 address advertised to players")
     parser.add_argument("--port", type=int, default=8200)
     parser.add_argument("--debug-discovery", action="store_true", help="log incoming SSDP searches")
     args = parser.parse_args()
-    identity = f"python-dlna-v2:{socket.gethostname()}:{args.folder.resolve()}"
+    if bool(args.folder) == bool(args.config):
+        parser.error("provide either a folder or --config, but not both")
+    try:
+        library = load_library_config(args.config) if args.config else Library(args.folder)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+    identity_paths = ";".join(str(path) for path in library.roots)
+    identity = f"python-dlna-v2:{socket.gethostname()}:{identity_paths}"
     uid = str(uuidlib.uuid5(uuidlib.NAMESPACE_URL, identity))
-    server = DLNAServer((args.host, args.port), Library(args.folder), args.name, uid, args.advertise)
+    server = DLNAServer((args.host, args.port), library, args.name, uid, args.advertise)
     try:
         discovery = SSDP(server, args.debug_discovery)
     except OSError as error:
         server.server_close()
         raise SystemExit(f"Could not start SSDP discovery on {args.advertise}: {error}")
     discovery.start()
-    print(f'Sharing "{server.library.root}" as "{args.name}" at {server.base_url}')
+    print(f'Sharing {len(library.roots)} path(s) as "{args.name}" at {server.base_url}')
+    for root in library.roots:
+        print(f"  + {root}")
+    for excluded in library.excludes:
+        print(f"  - {excluded}")
     print("Press Ctrl+C to stop.")
     try:
         server.serve_forever()
